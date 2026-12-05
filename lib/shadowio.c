@@ -93,7 +93,11 @@ static struct commonio_db shadow_db = {
 	false,			/* isopen */
 	false,			/* locked */
 	false,			/* readonly */
-	false			/* setname */
+	false,			/* setname */
+	NULL,			/* resolved_filename */
+	NULL,			/* resolved_basename */
+	-1,			/* dirfd */
+	-1			/* lockfd */
 };
 
 int spw_setdbname (const char *filename)
@@ -232,6 +236,11 @@ struct commonio_entry *__spw_get_head (void)
 void __spw_del_entry (const struct commonio_entry *ent)
 {
 	commonio_del_entry (&shadow_db, ent);
+}
+
+struct commonio_db *__spw_get_db (void)
+{
+	return &shadow_db;
 }
 
 /* Sort with respect to passwd ordering. */

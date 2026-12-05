@@ -544,7 +544,11 @@ static struct commonio_db subordinate_uid_db = {
 	false,			/* isopen */
 	false,			/* locked */
 	false,			/* readonly */
-	false			/* setname */
+	false,			/* setname */
+	NULL,			/* resolved_filename */
+	NULL,			/* resolved_basename */
+	-1,			/* dirfd */
+	-1			/* lockfd */
 };
 
 /*
@@ -752,7 +756,11 @@ static struct commonio_db subordinate_gid_db = {
 	false,			/* isopen */
 	false,			/* locked */
 	false,			/* readonly */
-	false			/* setname */
+	false,			/* setname */
+	NULL,			/* resolved_filename */
+	NULL,			/* resolved_basename */
+	-1,			/* dirfd */
+	-1			/* lockfd */
 };
 
 int sub_gid_setdbname (const char *filename)

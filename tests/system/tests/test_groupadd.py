@@ -4,12 +4,54 @@ Test groupadd
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import pytest
 from passlib.hash import sha512_crypt
 from pytest_mh.conn import ProcessError
 
 from framework.roles.shadow import Shadow
 from framework.topology import KnownTopology
+
+
+@contextmanager
+def _hold_file_lock(shadow: Shadow, lock_file: str):
+    """
+    Hold an exclusive flock on ``lock_file`` from a background holder process
+    so the shadow tools observe a genuinely busy kernel lock. The holder is
+    killed and the lock waited for to be released before the block exits.
+    """
+    tmpdir = shadow.host.conn.run(
+        "mktemp -d /var/tmp/shadow-lock-holder.XXXXXX"
+    ).stdout.strip()
+    assert tmpdir, "Failed to create temporary directory"
+    try:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            setsid flock -x {lock_file} -c 'sleep 300' &
+            echo $! > '{tmpdir}/holder'
+            sleep 0.5
+            """
+        )
+        yield
+    finally:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            if [ -f '{tmpdir}/holder' ]; then
+                hp=$(cat '{tmpdir}/holder')
+                kill -9 -- "-$hp" 2>/dev/null || true
+                i=0
+                while [ "$i" -lt 25 ] && ! flock -x -n {lock_file} -c true; do
+                    sleep 0.2
+                    i=$((i + 1))
+                done
+            fi
+            rm -rf '{tmpdir}'
+            """,
+            raise_on_error=False,
+        )
 
 
 @pytest.mark.topology(KnownTopology.Shadow)
@@ -355,9 +397,9 @@ def test_groupadd__invalid_name(shadow: Shadow):
 )
 def test_groupadd__locked_file(shadow: Shadow, lock_file: str):
     """
-    :title: Group creation fails when a lock file exists
+    :title: Group creation fails when the lock file is held
     :setup:
-        1. Create lock file
+        1. Hold the lock file with a background process
     :steps:
         1. Attempt to create group
         2. Verify that groupadd command fails
@@ -370,17 +412,127 @@ def test_groupadd__locked_file(shadow: Shadow, lock_file: str):
     """
     shadow.fs.touch(lock_file)
 
-    with pytest.raises(ProcessError) as exc_info:
-        shadow.groupadd("tgroup")
+    with _hold_file_lock(shadow, lock_file):
+        with pytest.raises(ProcessError) as exc_info:
+            shadow.groupadd("tgroup")
 
-    assert exc_info.value.rc == 10, f"Expected rc=10 (cannot lock file), got {exc_info.value.rc}"
+        assert exc_info.value.rc == 10, f"Expected rc=10 (cannot lock file), got {exc_info.value.rc}"
 
-    group_entry = shadow.tools.getent.group("tgroup")
-    assert group_entry is None, "Group should not be found"
+        group_entry = shadow.tools.getent.group("tgroup")
+        assert group_entry is None, "Group should not be found"
 
-    if shadow.host.features["gshadow"]:
-        gshadow_entry = shadow.tools.getent.gshadow("tgroup")
-        assert gshadow_entry is None, "Group should not be found"
+        if shadow.host.features["gshadow"]:
+            gshadow_entry = shadow.tools.getent.gshadow("tgroup")
+            assert gshadow_entry is None, "Group should not be found"
+
+
+@pytest.mark.topology(KnownTopology.Shadow)
+def test_groupadd__lock_file_live_pid_not_held(shadow: Shadow):
+    """
+    :title: Group creation succeeds when the lock file holds a live PID that does not hold the lock
+    :setup:
+        1. Start a background process and record its PID in the lock file
+    :steps:
+        1. Attempt to create group
+        2. Check group entry
+        3. Check that the lock file now holds the tool's PID, not the holder's
+    :expectedresults:
+        1. Group is created (a recorded live PID without the kernel lock must not block)
+        2. Group entry exists
+        3. The lock file is rewritten with the tool's own PID
+    :customerscenario: False
+    """
+    lock_file = "/etc/group.lock"
+    shadow.fs.touch(lock_file)
+
+    tmpdir = shadow.host.conn.run(
+        "mktemp -d /var/tmp/shadow-lock-livepid.XXXXXX"
+    ).stdout.strip()
+    assert tmpdir, "Failed to create temporary directory"
+    try:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            setsid sleep 300 &
+            echo $! > '{tmpdir}/holder'
+            sleep 0.5
+            cat '{tmpdir}/holder' > {lock_file}
+            """
+        )
+
+        shadow.groupadd("tgroup_livepid")
+
+        group_entry = shadow.tools.getent.group("tgroup_livepid")
+        assert group_entry is not None, "Group should be created (recorded live PID must not block)"
+
+        lock_content = shadow.host.conn.run(f"cat {lock_file}").stdout.strip()
+        holder_pid = shadow.host.conn.run(f"cat '{tmpdir}/holder'").stdout.strip()
+        assert lock_content != holder_pid, "Lock file should be rewritten with the tool's PID"
+    finally:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            if [ -f '{tmpdir}/holder' ]; then
+                hp=$(cat '{tmpdir}/holder')
+                kill -9 -- "-$hp" 2>/dev/null || true
+            fi
+            rm -rf '{tmpdir}'
+            """,
+            raise_on_error=False,
+        )
+
+
+@pytest.mark.topology(KnownTopology.Shadow)
+def test_groupadd__lock_file_empty_adopted(shadow: Shadow):
+    """
+    :title: Group creation succeeds when the lock file is empty and no one holds the lock
+    :setup:
+        1. Create an empty lock file
+    :steps:
+        1. Attempt to create group
+        2. Check group entry
+        3. Check that the lock file now holds a numeric PID
+    :expectedresults:
+        1. Group is created (an empty lock file with no holder is adopted)
+        2. Group entry exists
+        3. The lock file holds a numeric PID (the tool's)
+    :customerscenario: False
+    """
+    lock_file = "/etc/group.lock"
+    shadow.fs.touch(lock_file)
+    shadow.fs.truncate(lock_file)
+
+    shadow.groupadd("tgroup_empty")
+
+    group_entry = shadow.tools.getent.group("tgroup_empty")
+    assert group_entry is not None, "Group should be created (empty lock file must be adopted)"
+
+    lock_content = shadow.host.conn.run(f"cat {lock_file}").stdout.strip()
+    assert lock_content.isdigit(), f"Lock file should hold a numeric PID after adoption, got: {lock_content!r}"
+
+
+@pytest.mark.topology(KnownTopology.Shadow)
+def test_groupadd__lock_file_malformed_adopted(shadow: Shadow):
+    """
+    :title: Group creation succeeds when the lock file content is malformed and no one holds the lock
+    :setup:
+        1. Write non-numeric (malformed) content to the lock file
+    :steps:
+        1. Attempt to create group
+        2. Check group entry
+    :expectedresults:
+        1. Group is created (a malformed lock file with no holder is adopted)
+        2. Group entry exists
+    :customerscenario: False
+    """
+    lock_file = "/etc/group.lock"
+    shadow.fs.touch(lock_file)
+    shadow.host.conn.run(f"echo 'notaprocess' > {lock_file}")
+
+    shadow.groupadd("tgroup_malformed")
+
+    group_entry = shadow.tools.getent.group("tgroup_malformed")
+    assert group_entry is not None, "Group should be created (malformed lock file must be adopted)"
 
 
 @pytest.mark.topology(KnownTopology.Shadow)

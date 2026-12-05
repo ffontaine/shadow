@@ -85,6 +85,57 @@ def test_useradd__add_user(shadow: Shadow):
 
 
 @pytest.mark.topology(KnownTopology.Shadow)
+def test_useradd__shadow_database_is_symlink(shadow: Shadow):
+    """
+    :title: Create user when /etc/shadow is a symbolic link
+    :setup:
+        1. Save the original shadow database
+        2. Copy it to a temporary writable location
+        3. Replace /etc/shadow with a symbolic link to the copy
+    :steps:
+        1. Create a user
+        2. Check that /etc/shadow remains a symbolic link
+        3. Check that the new account is written to the symlink target
+    :expectedresults:
+        1. User creation succeeds
+        2. The symbolic link is preserved
+        3. The new account exists in the target database
+    :customerscenario: False
+    """
+    tmpdir = shadow.host.conn.run("mktemp -d /var/tmp/shadow-useradd.XXXXXX").stdout.strip()
+    assert tmpdir, "Failed to create temporary directory"
+
+    try:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            cp -a /etc/shadow '{tmpdir}/original-shadow'
+            cp -L -p /etc/shadow '{tmpdir}/shadow'
+            rm -f /etc/shadow
+            ln -s '{tmpdir}/shadow' /etc/shadow
+            """
+        )
+        shadow.useradd("-M tuser_symlink")
+        shadow.host.conn.run(
+            f"""
+            set -e
+            test -L /etc/shadow
+            test "$(readlink /etc/shadow)" = '{tmpdir}/shadow'
+            grep -q '^tuser_symlink:' '{tmpdir}/shadow'
+            """
+        )
+    finally:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            rm -f /etc/shadow
+            cp -a '{tmpdir}/original-shadow' /etc/shadow
+            rm -rf '{tmpdir}'
+            """
+        )
+
+
+@pytest.mark.topology(KnownTopology.Shadow)
 def test_useradd__recreate_deleted_user(shadow: Shadow):
     """
     :title: Recreate deleted user
@@ -698,3 +749,314 @@ def test_useradd__unknown_user_has_no_subordinate_ids(shadow: Shadow):
 
     subgid = shadow.tools.getsubids("nosuchuser", gid=True)
     assert subgid in ([], None), f"Unknown user should have no subgid ranges, got {subgid!r}"
+
+
+@pytest.mark.topology(KnownTopology.Shadow)
+def test_useradd__shadow_symlink_with_missing_target(shadow: Shadow):
+    """
+    :title: Create shadow database through a symbolic link with a missing target
+    :setup:
+        1. Save the original shadow database
+        2. Replace /etc/shadow with a symbolic link to a nonexistent file
+    :steps:
+        1. Create a user
+        2. Check that the symbolic link is preserved
+        3. Check that the target database is created and contains the user
+    :expectedresults:
+        1. User creation succeeds
+        2. The symbolic link is preserved
+        3. The missing target is created with the new account
+    :customerscenario: False
+    """
+    tmpdir = shadow.host.conn.run("mktemp -d /var/tmp/shadow-useradd-missing.XXXXXX").stdout.strip()
+    assert tmpdir, "Failed to create temporary directory"
+
+    try:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            cp -a /etc/shadow '{tmpdir}/original-shadow'
+            rm -f /etc/shadow
+            ln -s '{tmpdir}/shadow' /etc/shadow
+            """
+        )
+        shadow.useradd("-M tuser_missing_shadow_target")
+        shadow.host.conn.run(
+            f"""
+            set -e
+            test -L /etc/shadow
+            test "$(readlink /etc/shadow)" = '{tmpdir}/shadow'
+            test -f '{tmpdir}/shadow'
+            grep -q '^tuser_missing_shadow_target:' '{tmpdir}/shadow'
+            """
+        )
+    finally:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            rm -f /etc/shadow
+            cp -a '{tmpdir}/original-shadow' /etc/shadow
+            rm -rf '{tmpdir}'
+            """
+        )
+
+
+@pytest.mark.topology(KnownTopology.Shadow)
+def test_useradd__symlinked_databases_and_lock_file(shadow: Shadow):
+    """
+    :title: Create user when all shadow databases and the lckpwdf lock are symbolic links
+    :setup:
+        1. Save the original shadow databases
+        2. Copy each database to a temporary writable directory
+        3. Replace each database with a symbolic link to its copy
+        4. Replace /etc/.pwd.lock with a symbolic link into the temporary directory
+    :steps:
+        1. Create a user
+        2. Check that the symbolic links are preserved
+        3. Check that the new account is written to the symlink targets
+        4. Check that database lock files are created in the symlink target directory
+        5. Check that the lckpwdf lock file is created through the symlink
+    :expectedresults:
+        1. User creation succeeds
+        2. All symbolic links are preserved
+        3. The new account exists in the target databases
+        4. Lock files exist in the target directory
+        5. /etc/.pwd.lock remains a symbolic link and the target lock file exists
+    :customerscenario: False
+    """
+    tmpdir = shadow.host.conn.run("mktemp -d /var/tmp/shadow-useradd-sym.XXXXXX").stdout.strip()
+    assert tmpdir, "Failed to create temporary directory"
+
+    databases = ["passwd", "shadow", "group", "gshadow", "subuid", "subgid"]
+    try:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            for db in {' '.join(databases)}; do
+                if [ -f "/etc/$db" ]; then
+                    cp -a "/etc/$db" "{tmpdir}/original-$db"
+                    cp -L -p "/etc/$db" "{tmpdir}/$db"
+                    rm -f "/etc/$db"
+                    ln -s "{tmpdir}/$db" "/etc/$db"
+                fi
+            done
+            if [ -f /etc/.pwd.lock ]; then
+                cp -a /etc/.pwd.lock '{tmpdir}/original-pwd.lock'
+            fi
+            rm -f /etc/.pwd.lock
+            ln -s '{tmpdir}/.pwd.lock' /etc/.pwd.lock
+            """
+        )
+        shadow.useradd("-M tuser_allsym")
+        shadow.host.conn.run(
+            f"""
+            set -e
+            for db in {' '.join(databases)}; do
+                if [ -f "{tmpdir}/original-$db" ]; then
+                    test -L "/etc/$db"
+                    test "$(readlink "/etc/$db")" = "{tmpdir}/$db"
+                fi
+            done
+            grep -q '^tuser_allsym:' '{tmpdir}/passwd'
+            grep -q '^tuser_allsym:' '{tmpdir}/shadow'
+            test -L /etc/.pwd.lock
+            test -f '{tmpdir}/.pwd.lock'
+            test -s '{tmpdir}/passwd.lock'
+            test -s '{tmpdir}/group.lock'
+            """
+        )
+    finally:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            userdel tuser_allsym 2>/dev/null || true
+            for db in {' '.join(databases)}; do
+                if [ -f "{tmpdir}/original-$db" ]; then
+                    rm -f "/etc/$db"
+                    cp -a "{tmpdir}/original-$db" "/etc/$db"
+                fi
+            done
+            rm -f /etc/.pwd.lock
+            if [ -f '{tmpdir}/original-pwd.lock' ]; then
+                cp -a '{tmpdir}/original-pwd.lock' /etc/.pwd.lock
+            fi
+            rm -rf '{tmpdir}'
+            """
+        )
+
+
+@pytest.mark.topology(KnownTopology.Shadow)
+def test_useradd__concurrent_stale_lock_recovery(shadow: Shadow):
+    """
+    :title: Concurrent useradd on a symlinked passwd with a stale lock recovers without losing entries
+    :setup:
+        1. Save the original passwd database
+        2. Copy it to a temporary writable location
+        3. Replace /etc/passwd with a symbolic link to the copy
+        4. Seed the target lock file with a dead PID
+    :steps:
+        1. Run two useradd commands concurrently
+        2. Check that every successful run left its entry in the target database
+    :expectedresults:
+        1. At least one useradd succeeds
+        2. Each successful useradd has its entry present in the target database
+    :customerscenario: False
+    """
+    tmpdir = shadow.host.conn.run("mktemp -d /var/tmp/shadow-useradd-stale.XXXXXX").stdout.strip()
+    assert tmpdir, "Failed to create temporary directory"
+
+    try:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            cp -a /etc/passwd '{tmpdir}/original-passwd'
+            cp -L -p /etc/passwd '{tmpdir}/passwd'
+            rm -f /etc/passwd
+            ln -s '{tmpdir}/passwd' /etc/passwd
+            printf '%s' "$(cat /proc/sys/kernel/pid_max)" > '{tmpdir}/passwd.lock'
+            set +e
+            useradd -M cuser1 > '{tmpdir}/cuser1.out' 2>&1 &
+            p1=$!
+            useradd -M cuser2 > '{tmpdir}/cuser2.out' 2>&1 &
+            p2=$!
+            wait $p1
+            rc1=$?
+            wait $p2
+            rc2=$?
+            set -e
+            printf '%s %s\\n' "$rc1" "$rc2" > '{tmpdir}/rcs'
+            """
+        )
+        result = shadow.host.conn.run(f"cat '{tmpdir}/rcs'").stdout.strip().split()
+        rc1, rc2 = int(result[0]), int(result[1])
+
+        assert rc1 == 0 or rc2 == 0, f"At least one useradd should succeed, got rc1={rc1}, rc2={rc2}"
+        if rc1 == 0:
+            shadow.host.conn.run(
+                f"grep -q '^cuser1:' '{tmpdir}/passwd'",
+            )
+        if rc2 == 0:
+            shadow.host.conn.run(
+                f"grep -q '^cuser2:' '{tmpdir}/passwd'",
+            )
+    finally:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            userdel cuser1 2>/dev/null || true
+            userdel cuser2 2>/dev/null || true
+            rm -f /etc/passwd
+            cp -a '{tmpdir}/original-passwd' /etc/passwd
+            rm -rf '{tmpdir}'
+            """
+        )
+
+
+@pytest.mark.topology(KnownTopology.Shadow)
+def test_useradd__lock_released_after_abnormal_termination(shadow: Shadow):
+    """
+    :title: Lock file is released when a lock holder is killed with SIGKILL
+    :setup:
+        1. Seed /etc/group.lock with a dead PID
+        2. Start a process holding an exclusive flock on /etc/group.lock
+    :steps:
+        1. Verify groupadd is blocked while the flock is held
+        2. Kill the holder process group with SIGKILL
+        3. Verify the lock is free
+        4. Verify groupadd succeeds
+    :expectedresults:
+        1. groupadd fails with rc=10 while the lock is held
+        2. The kernel releases the flock when the holder dies
+        3. groupadd succeeds after the holder is killed
+    :customerscenario: False
+    """
+    tmpdir = shadow.host.conn.run("mktemp -d /var/tmp/shadow-useradd-kill.XXXXXX").stdout.strip()
+    assert tmpdir, "Failed to create temporary directory"
+
+    try:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            printf '%s' "$(cat /proc/sys/kernel/pid_max)" > /etc/group.lock
+            setsid flock -x /etc/group.lock -c 'sleep 300' &
+            echo $! > '{tmpdir}/holder'
+            sleep 0.5
+            """
+        )
+        with pytest.raises(ProcessError) as exc_info:
+            shadow.groupadd("tgroup_killed")
+        assert exc_info.value.rc == 10, f"Expected rc=10 (cannot lock file), got {exc_info.value.rc}"
+
+        shadow.host.conn.run(
+            f"""
+            set -e
+            hp=$(cat '{tmpdir}/holder')
+            kill -9 -- "-$hp" 2>/dev/null || true
+            i=0
+            while [ "$i" -lt 25 ] && ! flock -x -n /etc/group.lock -c true; do
+                sleep 0.2
+                i=$((i + 1))
+            done
+            flock -x -n /etc/group.lock -c true
+            """
+        )
+        shadow.groupadd("tgroup_killed")
+    finally:
+        shadow.host.conn.run("groupdel tgroup_killed 2>/dev/null || true")
+        shadow.host.conn.run(f"rm -rf '{tmpdir}'")
+
+
+@pytest.mark.topology(KnownTopology.Shadow)
+def test_useradd__symlinked_nested_target(shadow: Shadow):
+    """
+    :title: Create user when /etc/passwd is a symbolic link into a nested directory
+    :setup:
+        1. Save the original passwd database
+        2. Create a nested temporary directory structure
+        3. Copy passwd into it and replace /etc/passwd with a symbolic link
+    :steps:
+        1. Create a user
+        2. Check that the symbolic link is preserved
+        3. Check that the new account is written to the nested symlink target
+        4. Check that the lock file is created in the nested target directory
+    :expectedresults:
+        1. User creation succeeds
+        2. The symbolic link is preserved
+        3. The new account exists in the nested target database
+        4. The lock file exists in the nested target directory
+    :customerscenario: False
+    """
+    tmpdir = shadow.host.conn.run("mktemp -d /var/tmp/shadow-useradd-nested.XXXXXX").stdout.strip()
+    assert tmpdir, "Failed to create temporary directory"
+
+    try:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            cp -a /etc/passwd '{tmpdir}/original-passwd'
+            mkdir -p '{tmpdir}/a/b/c'
+            cp -L -p /etc/passwd '{tmpdir}/a/b/c/passwd'
+            rm -f /etc/passwd
+            ln -s '{tmpdir}/a/b/c/passwd' /etc/passwd
+            """
+        )
+        shadow.useradd("-M tuser_nested")
+        shadow.host.conn.run(
+            f"""
+            set -e
+            test -L /etc/passwd
+            test "$(readlink /etc/passwd)" = '{tmpdir}/a/b/c/passwd'
+            grep -q '^tuser_nested:' '{tmpdir}/a/b/c/passwd'
+            test -s '{tmpdir}/a/b/c/passwd.lock'
+            """
+        )
+    finally:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            userdel tuser_nested 2>/dev/null || true
+            rm -f /etc/passwd
+            cp -a '{tmpdir}/original-passwd' /etc/passwd
+            rm -rf '{tmpdir}'
+            """
+        )

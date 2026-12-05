@@ -14,11 +14,14 @@
 #include <limits.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <stdlib.h>
 #include <utime.h>
+#include <unistd.h>
 
 #include "alloc/malloc.h"
 #include "atoi/getnum.h"
@@ -45,12 +48,14 @@
 
 
 /* local function prototypes */
-static int check_link_count (const char *file, bool log);
-static int do_lock_file (const char *file, const char *lock, bool log);
-static /*@null@*/ /*@dependent@*/FILE *fmkstemp_set_perms (
-	char *name,
-	const struct stat *sb);
-static int create_backup (const char *, FILE *);
+static bool lock_file_write_pid (int fd);
+static int do_lock_file_at (int dirfd, const char *lock, bool log);
+static /*@null@*/ /*@dependent@*/FILE *fopen_temp_at (int dirfd,
+	const struct stat *sb, char *name, size_t namesize);
+static int create_backup_at (int dirfd, const char *, FILE *);
+static void commonio_clear_resolved_filename (struct commonio_db *);
+static const char *commonio_filename (const struct commonio_db *);
+static int commonio_resolve_filename (struct commonio_db *);
 static void free_linked_list (struct commonio_db *);
 static void add_one_entry (
 	struct commonio_db *db,
@@ -68,184 +73,422 @@ static /*@dependent@*/ /*@null@*/struct commonio_entry *next_entry_by_name (
 static int lock_count = 0;
 static bool nscd_need_reload = false;
 
-static int check_link_count (const char *file, bool log)
+/* Return the path used for filesystem operations. */
+MAYBE_UNUSED static const char *commonio_filename (const struct commonio_db *db)
 {
-	struct stat sb;
-
-	if (stat (file, &sb) != 0) {
-		if (log) {
-			fprinte(log_get_logfd(), "%s: %s file stat error",
-			        log_get_progname(), file);
-		}
-		return 0;
-	}
-
-	if (sb.st_nlink != 2) {
-		if (log) {
-			fprintf(log_get_logfd(),
-			        "%s: %s: lock file already used (nlink: %ju)\n",
-			        log_get_progname(), file, (uintmax_t) sb.st_nlink);
-		}
-		return 0;
-	}
-
-	return 1;
+	return (NULL != db->resolved_filename)
+	     ? db->resolved_filename : db->filename;
 }
 
+static void commonio_clear_resolved_filename (struct commonio_db *db)
+{
+	if (db->dirfd >= 0) {
+		(void) close (db->dirfd);
+		db->dirfd = -1;
+	}
+	free (db->resolved_filename);
+	db->resolved_filename = NULL;
+	free (db->resolved_basename);
+	db->resolved_basename = NULL;
+}
 
-static int do_lock_file (const char *file, const char *lock, bool log)
+/* Open a canonical absolute directory path without following symlinks. */
+int commonio_open_dir (const char *path)
+{
+	char *copy;
+	char *saveptr = NULL;
+	char *component;
+	int dirfd;
+
+	if ('/' != path[0]) {
+		errno = EINVAL;
+		return -1;
+	}
+	copy = strdup (path);
+	if (NULL == copy) {
+		errno = ENOMEM;
+		return -1;
+	}
+	dirfd = open ("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dirfd < 0) {
+		free (copy);
+		return -1;
+	}
+	for (component = strtok_r (copy, "/", &saveptr);
+	     NULL != component;
+	     component = strtok_r (NULL, "/", &saveptr)) {
+		int nextfd = openat (dirfd, component,
+		                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (nextfd < 0) {
+			int saved_errno = errno;
+			(void) close (dirfd);
+			free (copy);
+			errno = saved_errno;
+			return -1;
+		}
+		(void) close (dirfd);
+		dirfd = nextfd;
+	}
+	free (copy);
+	return dirfd;
+}
+
+/* Resolve a database path, including a symlink with a missing target. */
+static int commonio_resolve_path (const char *filename,
+                                  char resolved[PATH_MAX], unsigned int depth)
+{
+	char path[PATH_MAX], parent[PATH_MAX], parent_resolved[PATH_MAX];
+	char candidate[PATH_MAX], link[PATH_MAX], basename[PATH_MAX];
+	char *slash;
+	struct stat sb;
+	ssize_t len;
+	int ret;
+
+	if (depth >= 40) {
+		errno = ELOOP;
+		return -1;
+	}
+
+	if (NULL != realpath (filename, resolved)) {
+		return 0;
+	}
+	if (ENOENT != errno) {
+		return -1;
+	}
+
+	ret = lstat (filename, &sb);
+	if (ret == 0 && S_ISLNK (sb.st_mode)) {
+		len = readlink (filename, link, sizeof (link) - 1);
+		if (len < 0) {
+			return -1;
+		}
+		if ((size_t) len >= sizeof (link) - 1) {
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		link[len] = '\0';
+		if ('/' == link[0]) {
+			return commonio_resolve_path (link, resolved, depth + 1);
+		}
+		if (strlen (filename) >= sizeof (path)) {
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		strcpy (path, filename);
+		slash = strrchr (path, '/');
+		if (NULL == slash) {
+			strcpy (parent, ".");
+		} else if (slash == path) {
+			slash[1] = '\0';
+			strcpy (parent, path);
+		} else {
+			*slash = '\0';
+			strcpy (parent, path);
+		}
+		if (NULL == realpath (parent, parent_resolved)) {
+			return -1;
+		}
+		ret = snprintf (candidate, sizeof (candidate), "%s%s%s",
+		                parent_resolved,
+		                (0 == strcmp (parent_resolved, "/")) ? "" : "/",
+		                link);
+		if (ret < 0 || (size_t) ret >= sizeof (candidate)) {
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		return commonio_resolve_path (candidate, resolved, depth + 1);
+	}
+	if (ret != 0 && errno != ENOENT) {
+		return -1;
+	}
+
+	/* The final component does not exist yet; resolve its parent. */
+	if (strlen (filename) >= sizeof (path)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	strcpy (path, filename);
+	slash = strrchr (path, '/');
+	if (NULL == slash) {
+		strcpy (parent, ".");
+		strcpy (basename, path);
+	} else {
+		strcpy (basename, slash + 1);
+		if (slash == path) {
+			slash[1] = '\0';
+			strcpy (parent, path);
+		} else {
+			*slash = '\0';
+			strcpy (parent, path);
+		}
+	}
+	if (NULL == realpath (parent, parent_resolved)) {
+		return -1;
+	}
+	ret = snprintf (resolved, PATH_MAX, "%s%s%s", parent_resolved,
+	                (0 == strcmp (parent_resolved, "/")) ? "" : "/",
+	                basename);
+	if (ret < 0 || ret >= PATH_MAX) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	return 0;
+}
+
+/* Resolve the database path before creating lock and temporary files. */
+static int commonio_resolve_filename (struct commonio_db *db)
+{
+	char resolved[PATH_MAX];
+	char *slash;
+	char parent[PATH_MAX];
+
+	if (NULL != db->resolved_filename) {
+		return 0;
+	}
+	if (commonio_resolve_path (db->filename, resolved, 0) != 0) {
+		return -1;
+	}
+	db->resolved_filename = strdup (resolved);
+	if (NULL == db->resolved_filename) {
+		errno = ENOMEM;
+		return -1;
+	}
+	db->resolved_basename = strdup (resolved);
+	if (NULL == db->resolved_basename) {
+		commonio_clear_resolved_filename (db);
+		errno = ENOMEM;
+		return -1;
+	}
+	slash = strrchr (db->resolved_basename, '/');
+	if (NULL == slash) {
+		strcpy (parent, ".");
+	} else {
+		if ('\0' == slash[1]) {
+			commonio_clear_resolved_filename (db);
+			errno = EISDIR;
+			return -1;
+		}
+		if (slash == db->resolved_basename) {
+			strcpy (parent, "/");
+		} else {
+			*slash = '\0';
+			strcpy (parent, db->resolved_basename);
+		}
+		memmove (db->resolved_basename, slash + 1, strlen (slash + 1) + 1);
+	}
+	db->dirfd = commonio_open_dir (parent);
+	if (db->dirfd < 0) {
+		commonio_clear_resolved_filename (db);
+		return -1;
+	}
+	return 0;
+}
+
+/* Write our PID into the lock file referred to by an open descriptor. */
+static bool lock_file_write_pid (int fd)
+{
+	char   buf[32];
+	ssize_t len;
+
+	stprintf_a (buf, "%lu", (unsigned long) getpid ());
+	len = (ssize_t) strlen (buf);
+	if (   (ftruncate (fd, 0) != 0)
+	    || (pwrite (fd, buf, len, 0) != len)
+	    || (fdatasync (fd) != 0)) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Acquire the database lock file, relative to dirfd.
+ *
+ * The lock file is created on first use and persists: it is never
+ * removed while the lock is held nor when it is released. The lock
+ * itself is a BSD exclusive lock (flock) on the lock file, held for as
+ * long as the returned descriptor stays open: the kernel guarantees a
+ * single holder and releases the lock when the holder dies, so no
+ * stale-lock bookkeeping is required for correctness. The lock is the
+ * sole authority: any pre-existing file, however its recorded PID
+ * reads, is adopted once the flock is acquired. The file also records
+ * the PID of the current holder for diagnostics, written only after
+ * the lock is held, so a crash between creation and the PID write
+ * leaves an empty file that the next lock still adopts.
+ *
+ * On success, return an open descriptor to the lock file. The caller
+ * must keep the descriptor open for as long as the lock must be held;
+ * closing it releases the lock. On failure, return -1 with errno set:
+ * EEXIST if another process holds the lock, EINVAL if a pre-existing
+ * lock file is not a regular file.
+ */
+static int do_lock_file_at (int dirfd, const char *lock, bool log)
 {
 	int      fd;
-	int      retval;
 	char     buf[32];
 	pid_t    pid;
 	ssize_t  len;
 
-	fd = open (file, O_CREAT | O_TRUNC | O_WRONLY, 0600);
-	if (-1 == fd) {
-		if (log) {
-			fprinte(log_get_logfd(), "%s: %s", log_get_progname(), file);
-		}
-		return 0;
-	}
-
-	pid = getpid ();
-	stprintf_a(buf, "%lu", (unsigned long) pid);
-	len = (ssize_t) strlen (buf) + 1;
-	if (write_full(fd, buf, len) == -1) {
-		if (log) {
-			fprinte(log_get_logfd(), "%s: %s file write error",
-			        log_get_progname(), file);
-		}
-		(void) close (fd);
-		unlink (file);
-		return 0;
-	}
-	if (fdatasync (fd) == -1) {
-		if (log) {
-			fprinte(log_get_logfd(), "%s: %s file sync error",
-			        log_get_progname(), file);
-		}
-		(void) close (fd);
-		unlink (file);
-		return 0;
-	}
-	close (fd);
-
-	if (link (file, lock) == 0) {
-		retval = check_link_count (file, log);
-		unlink (file);
-		return retval;
-	}
-
-	fd = open (lock, O_RDWR);
-	if (-1 == fd) {
-		if (log) {
+	/* O_EXCL makes the initial creation atomic. */
+	fd = openat (dirfd, lock,
+	             O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0 && (EEXIST != errno)) {
+		if (log)
 			fprinte(log_get_logfd(), "%s: %s", log_get_progname(), lock);
-		}
-		unlink (file);
-		errno = EINVAL;
-		return 0;
+		return -1;
 	}
-	len = read(fd, buf, sizeof(buf) - 1);
-	close (fd);
-	if (len <= 0) {
-		if (log) {
-			(void) fprintf (log_get_logfd(),
-			                "%s: existing lock file %s without a PID\n",
-			                log_get_progname(), lock);
+	if (fd >= 0) {
+		/*
+		 * We created the file. Take the lock before writing the PID,
+		 * so a crash after creation cannot leave a file that looks
+		 * locked. If another process wins the lock race, leave the
+		 * file in place: it may belong to the winner, and removing
+		 * it could race with its unlock.
+		 */
+		if (0 != flock (fd, LOCK_EX | LOCK_NB)) {
+			(void) close (fd);
+			if (log)
+				fprinte(log_get_logfd(), "%s: %s file lock error",
+				        log_get_progname(), lock);
+			errno = EEXIST;
+			return -1;
 		}
-		unlink (file);
-		errno = EINVAL;
-		return 0;
+		if (!lock_file_write_pid (fd)) {
+			int saved_errno = errno;
+			/* closing releases the lock; the file persists, empty */
+			(void) close (fd);
+			errno = saved_errno;
+			if (log)
+				fprinte(log_get_logfd(), "%s: %s file write/sync error",
+				        log_get_progname(), lock);
+			return -1;
+		}
+		return fd;
 	}
-	stpcpy(&buf[len], "");
-	if (get_pid(buf, &pid) == -1) {
-		if (log) {
-			(void) fprintf (log_get_logfd(),
-			                "%s: existing lock file %s with an invalid PID '%s'\n",
-			                log_get_progname(), lock, buf);
-		}
-		unlink (file);
-		errno = EINVAL;
-		return 0;
+
+	/* A lock file already exists; take the lock on it. */
+	fd = openat (dirfd, lock, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		if (log)
+			fprinte(log_get_logfd(), "%s: %s", log_get_progname(), lock);
+		return -1;
 	}
-	if (kill (pid, 0) == 0) {
-		if (log) {
-			(void) fprintf (log_get_logfd(),
-			                "%s: lock %s already used by PID %lu\n",
-			                log_get_progname(), lock, (unsigned long) pid);
+	{
+		struct stat sb;
+		if (fstat (fd, &sb) != 0 || !S_ISREG (sb.st_mode)) {
+			(void) close (fd);
+			errno = EINVAL;
+			if (log)
+				fprinte(log_get_logfd(), "%s: %s", log_get_progname(), lock);
+			return -1;
 		}
-		unlink (file);
+	}
+	if (0 != flock (fd, LOCK_EX | LOCK_NB)) {
+		/*
+		 * Another process holds the lock. The descriptor is still
+		 * open, so the recorded PID can be read best-effort for
+		 * diagnostics; closing it releases no lock of ours.
+		 */
+		if (log) {
+			len = pread (fd, buf, sizeof (buf) - 1, 0);
+			if (len > 0) {
+				buf[len] = '\0';
+			}
+			if (   (len > 0)
+			    && (0 == get_pid (buf, &pid))) {
+				(void) fprintf (log_get_logfd(),
+				                "%s: lock %s already used by PID %lu\n",
+				                log_get_progname(), lock,
+				                (unsigned long) pid);
+			} else {
+				(void) fprintf (log_get_logfd(),
+				                "%s: lock %s already used\n",
+				                log_get_progname(), lock);
+			}
+		}
+		(void) close (fd);
 		errno = EEXIST;
-		return 0;
+		return -1;
 	}
-	if (unlink (lock) != 0) {
-		if (log) {
-			fprinte(log_get_logfd(), "%s: cannot get lock %s",
+	/*
+	 * The lock is ours, so we are the only holder: adopt the file no
+	 * matter what it records. An empty or invalid recorded PID means
+	 * the previous holder never cleaned up (for example, it crashed);
+	 * only the lock decides.
+	 */
+	if (!lock_file_write_pid (fd)) {
+		int saved_errno = errno;
+		(void) close (fd);
+		errno = saved_errno;
+		if (log)
+			fprinte(log_get_logfd(), "%s: %s file write/sync error",
 			        log_get_progname(), lock);
-		}
-		unlink (file);
-		return 0;
+		return -1;
 	}
-
-	retval = 0;
-	if (link (file, lock) == 0) {
-		retval = check_link_count (file, log);
-	} else {
-		if (log) {
-			fprinte(log_get_logfd(), "%s: cannot get lock %s",
-			        log_get_progname(), lock);
-		}
-	}
-
-	unlink (file);
-	return retval;
+	return fd;
 }
 
-
-static /*@null@*/ /*@dependent@*/FILE *fmkstemp_set_perms (
-	char *name,
-	const struct stat *sb)
+static /*@null@*/ /*@dependent@*/FILE *fopen_temp_at (int dirfd,
+        const struct stat *sb, char *name, size_t namesize)
 {
+	int fd;
 	FILE *fp;
+	unsigned int tries;
 
-	fp = fmkomstemp(name, 0, 0600);
-	if (NULL == fp) {
+	for (tries = 0; tries < 100; tries++) {
+		/*
+		 * Use a CSPRNG-generated suffix: with O_EXCL the name only
+		 * needs to be unique, and unpredictable names stop a local
+		 * attacker with write access to the directory from pre-creating
+		 * the expected names to force creation to fail.
+		 */
+		unsigned long r = csrand_uniform (UINT32_MAX + 1UL);
+		int len = snprintf (name, namesize, ".shadow-utils.%ju.%08lx",
+		                    (uintmax_t) getpid (), r);
+		if (len < 0 || (size_t) len >= namesize) {
+			errno = ENAMETOOLONG;
+			return NULL;
+		}
+		fd = openat (dirfd, name,
+		             O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd >= 0)
+			break;
+		if (errno != EEXIST)
+			return NULL;
+	}
+	if (tries == 100) {
+		errno = EEXIST;
 		return NULL;
 	}
-
-	if (fchown (fileno (fp), sb->st_uid, sb->st_gid) != 0) {
-		goto fail;
+	if (fchown (fd, sb->st_uid, sb->st_gid) != 0 ||
+	    fchmod (fd, sb->st_mode & 0664) != 0) {
+		int saved_errno = errno;
+		(void) close (fd);
+		(void) unlinkat (dirfd, name, 0);
+		errno = saved_errno;
+		return NULL;
 	}
-	if (fchmod (fileno (fp), sb->st_mode & 0664) != 0) {
-		goto fail;
+	fp = fdopen (fd, "w+");
+	if (NULL == fp) {
+		int saved_errno = errno;
+		(void) close (fd);
+		(void) unlinkat (dirfd, name, 0);
+		errno = saved_errno;
 	}
-
 	return fp;
-
-      fail:
-	(void) fclose (fp);
-	/* fmkstemp_set_perms is used for intermediate files */
-	(void) unlink (name);
-	return NULL;
 }
 
-
-static int create_backup (const char *name, FILE * fp)
+static int create_backup_at (int dirfd, const char *name, FILE *fp)
 {
 	char  tmpf[PATH_MAX], target[PATH_MAX];
 	struct stat sb;
-	struct utimbuf ub;
+	struct timespec times[2];
 	FILE *bkfp;
 	int c;
 
-	stprintf_a(tmpf, "%s.cioXXXXXX", name);
 	if (fstat (fileno (fp), &sb) != 0) {
 		return -1;
 	}
-
-	bkfp = fmkstemp_set_perms(tmpf, &sb);
+	bkfp = fopen_temp_at (dirfd, &sb, tmpf, sizeof (tmpf));
 	if (NULL == bkfp) {
 		return -1;
 	}
@@ -259,30 +502,34 @@ static int create_backup (const char *name, FILE * fp)
 			}
 		}
 	}
-	if ((c != EOF) || (ferror (fp) != 0) || (fflush (bkfp) != 0)) {
+	if ((c != EOF) || (ferror (fp) != 0) || (fflush (bkfp) != 0) ||
+	    fsync (fileno (bkfp)) != 0) {
 		(void) fclose (bkfp);
-		unlink(tmpf);
+		(void) unlinkat (dirfd, tmpf, 0);
 		return -1;
 	}
+	times[0] = sb.st_atim;
+	times[1] = sb.st_mtim;
+	if (futimens (fileno (bkfp), times) != 0) {
+		(void) fclose (bkfp);
+		(void) unlinkat (dirfd, tmpf, 0);
+		return -1;
+	}
+	/* Synchronize the metadata change (timestamps) as well. */
 	if (fsync (fileno (bkfp)) != 0) {
 		(void) fclose (bkfp);
-		unlink(tmpf);
+		(void) unlinkat (dirfd, tmpf, 0);
 		return -1;
 	}
 	if (fclose (bkfp) != 0) {
-		unlink(tmpf);
+		(void) unlinkat (dirfd, tmpf, 0);
 		return -1;
 	}
-
-	stprintf_a(target, "%s-", name);
-	if (rename(tmpf, target) != 0) {
-		unlink(tmpf);
+	if (stprintf_a(target, "%s-", name) == -1 ||
+	    renameat (dirfd, tmpf, dirfd, target) != 0) {
+		(void) unlinkat (dirfd, tmpf, 0);
 		return -1;
 	}
-
-	ub.actime = sb.st_atime;
-	ub.modtime = sb.st_mtime;
-	(void) utime(target, &ub);
 	return 0;
 }
 
@@ -308,6 +555,7 @@ static void free_linked_list (struct commonio_db *db)
 
 int commonio_setname (struct commonio_db *db, const char *name)
 {
+	commonio_clear_resolved_filename (db);
 	stprintf_a(db->filename, "%s", name);
 	db->setname = true;
 	return 1;
@@ -323,30 +571,35 @@ bool commonio_present (const struct commonio_db *db)
 int commonio_lock_nowait (struct commonio_db *db, bool log)
 {
 	int   err = 0;
-	char  *file = NULL;
-	char  *lock = NULL;
+	char  lock[PATH_MAX];
 
-	if (db->locked) {
+	if (db->locked)
 		return 1;
+	if (commonio_resolve_filename (db) != 0) {
+		if (log)
+			fprinte(log_get_logfd(), "%s: %s", log_get_progname(), db->filename);
+		return 0;
 	}
-
-	file = aprintf("%s.%ju", db->filename, (uintmax_t) getpid());
-	if (file == NULL)
-		goto cleanup_ENOMEM;
-
-	lock = aprintf("%s.lock", db->filename);
-	if (lock == NULL)
-		goto cleanup_ENOMEM;
-
-	if (do_lock_file (file, lock, log) != 0) {
+	if (stprintf_a(lock, "%s.lock", db->resolved_basename) == -1) {
+		errno = ENAMETOOLONG;
+		goto cleanup;
+	}
+	/*
+	 * On success, do_lock_file_at() returns an open descriptor on the
+	 * lock file, which must stay open for the whole lock lifetime:
+	 * closing it releases the lock.
+	 */
+	db->lockfd = do_lock_file_at (db->dirfd, lock, log);
+	if (db->lockfd >= 0) {
 		db->locked = true;
 		lock_count++;
 		err = 1;
+	} else {
+		db->lockfd = -1;
 	}
-
-cleanup_ENOMEM:
-	free(file);
-	free(lock);
+cleanup:
+	if (!err)
+		commonio_clear_resolved_filename (db);
 	return err;
 }
 
@@ -383,6 +636,7 @@ int commonio_lock (struct commonio_db *db)
 		}
 
 		ulckpwdf ();
+		commonio_clear_resolved_filename (db);
 		return 0;		/* failure */
 	}
 #endif				/* !HAVE_LCKPWDF */
@@ -408,9 +662,11 @@ int commonio_lock (struct commonio_db *db)
 		if (geteuid () != 0) {
 			(void) fprintf (log_get_logfd(), "%s: Permission denied.\n",
 			                log_get_progname());
+			commonio_clear_resolved_filename (db);
 			return 0;
 		}
 	}
+	commonio_clear_resolved_filename (db);
 	return 0;		/* failure */
 }
 
@@ -437,27 +693,28 @@ static void dec_lock_count (void)
 
 int commonio_unlock (struct commonio_db *db, bool process_selinux)
 {
-	char  lock[1029];
+	int ret = 1;
 
 	if (db->isopen) {
 		db->readonly = true;
-		if (commonio_close (db, process_selinux) == 0) {
-			if (db->locked) {
-				dec_lock_count ();
-			}
-			return 0;
-		}
+		ret = commonio_close (db, process_selinux);
 	}
 	if (db->locked) {
 		/*
-		 * Unlock in reverse order: remove the lock file,
-		 * then call ulckpwdf() (if used) on last unlock.
+		 * Unlock in reverse order: release the lock, then call
+		 * ulckpwdf() (if used) on last unlock. Closing the lock file
+		 * descriptor releases the kernel lock; the lock file itself
+		 * persists. The kernel lock is always released here, even if
+		 * the database close above reported an error.
 		 */
 		db->locked = false;
-		stprintf_a(lock, "%s.lock", db->filename);
-		unlink (lock);
+		if (db->lockfd >= 0) {
+			(void) close (db->lockfd);
+			db->lockfd = -1;
+		}
 		dec_lock_count ();
-		return 1;
+		commonio_clear_resolved_filename (db);
+		return (0 == ret) ? 0 : 1;
 	}
 	return 0;
 }
@@ -560,22 +817,43 @@ commonio_open(struct commonio_db *db, int mode)
 		errno = EACCES;
 		return 0;
 	}
+	if (commonio_resolve_filename (db) != 0) {
+		return 0;
+	}
 
 	db->head = NULL;
 	db->tail = NULL;
 	db->cursor = NULL;
 	db->changed = false;
 
-	fd = open (db->filename,
+	fd = openat (db->dirfd, db->resolved_basename,
 	             (db->readonly ? O_RDONLY : O_RDWR)
 	           | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
 	saved_errno = errno;
 	db->fp = NULL;
 	if (fd >= 0) {
+		struct stat db_stat;
+		if (fstat (fd, &db_stat) != 0) {
+			int saved_errno = errno;
+			(void) close (fd);
+			if (!db->locked)
+				commonio_clear_resolved_filename (db);
+			errno = saved_errno;
+			return 0;
+		}
+		if (!S_ISREG (db_stat.st_mode)) {
+			(void) close (fd);
+			if (!db->locked)
+				commonio_clear_resolved_filename (db);
+			errno = EINVAL;
+			return 0;
+		}
 #ifdef WITH_TCB
 		if (tcb_is_suspect (fd) != 0) {
 			(void) close (fd);
 			errno = EINVAL;
+			if (!db->locked)
+				commonio_clear_resolved_filename (db);
 			return 0;
 		}
 #endif				/* WITH_TCB */
@@ -596,6 +874,8 @@ commonio_open(struct commonio_db *db, int mode)
 			db->isopen = true;
 			return 1;
 		}
+		if (!db->locked)
+			commonio_clear_resolved_filename (db);
 		return 0;
 	}
 
@@ -663,6 +943,8 @@ commonio_open(struct commonio_db *db, int mode)
 	free_linked_list (db);
 	fclose (db->fp);
 	db->fp = NULL;
+	if (!db->locked)
+		commonio_clear_resolved_filename (db);
 	errno = saved_errno;
 	return 0;
 }
@@ -872,11 +1154,11 @@ commonio_close(struct commonio_db *db, MAYBE_UNUSED bool process_selinux)
 		 */
 #ifdef WITH_SELINUX
 		if (process_selinux
-		    && set_selinux_file_context (db->filename, S_IFREG) != 0) {
+		    && set_selinux_file_context (commonio_filename (db), S_IFREG) != 0) {
 			errors = true;
 		}
 #endif
-		if (create_backup(db->filename, db->fp) != 0) {
+		if (create_backup_at(db->dirfd, db->resolved_basename, db->fp) != 0) {
 			errors = true;
 		}
 
@@ -903,17 +1185,15 @@ commonio_close(struct commonio_db *db, MAYBE_UNUSED bool process_selinux)
 		sb.st_gid = db->st_gid;
 	}
 
-	if (stprintf_a(tmpf, "%s.cioXXXXXX", db->filename) == -1)
-		goto fail;
 
 #ifdef WITH_SELINUX
 	if (process_selinux
-	    && set_selinux_file_context (db->filename, S_IFREG) != 0) {
+	    && set_selinux_file_context (commonio_filename (db), S_IFREG) != 0) {
 		errors = true;
 	}
 #endif
 
-	db->fp = fmkstemp_set_perms(tmpf, &sb);
+	db->fp = fopen_temp_at(db->dirfd, &sb, tmpf, sizeof (tmpf));
 	if (NULL == db->fp) {
 		goto fail;
 	}
@@ -937,11 +1217,12 @@ commonio_close(struct commonio_db *db, MAYBE_UNUSED bool process_selinux)
 	db->fp = NULL;
 
 	if (errors) {
-		unlink(tmpf);
+		(void) unlinkat (db->dirfd, tmpf, 0);
 		goto fail;
 	}
 
-	if (rename(tmpf, db->filename) != 0) {
+	if (renameat(db->dirfd, tmpf, db->dirfd, db->resolved_basename) != 0) {
+		(void) unlinkat (db->dirfd, tmpf, 0);
 		goto fail;
 	}
 
@@ -959,6 +1240,9 @@ commonio_close(struct commonio_db *db, MAYBE_UNUSED bool process_selinux)
       success:
 
 	free_linked_list (db);
+	if (!db->locked) {
+		commonio_clear_resolved_filename (db);
+	}
 	return !errors;
 }
 

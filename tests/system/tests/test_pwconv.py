@@ -74,3 +74,58 @@ def test_pwconv__basic_conversion(shadow: Shadow):
     assert shadow_tuser1.last_changed == days_since_epoch(), "Incorrect last changed"
     assert shadow_tuser1.max_days == 99999, "Incorrect max days"
     assert shadow_tuser1.warn_days == 7, "Incorrect warn days"
+
+
+@pytest.mark.topology(KnownTopology.Shadow)
+def test_pwconv__symlinked_passwd_backup_permissions(shadow: Shadow):
+    """
+    :title: Set backup permissions when /etc/passwd is a symbolic link
+    :setup:
+        1. Save the original passwd and shadow databases
+        2. Install an old-format passwd database behind a symbolic link
+    :steps:
+        1. Run pwconv
+        2. Check that /etc/passwd remains a symbolic link
+        3. Check that the backup is created beside the target with mode 0600
+    :expectedresults:
+        1. pwconv succeeds
+        2. The symbolic link is preserved
+        3. The target backup has mode 0600
+    :customerscenario: False
+    """
+    tmpdir = shadow.host.conn.run("mktemp -d /var/tmp/shadow-pwconv.XXXXXX").stdout.strip()
+    assert tmpdir, "Failed to create temporary directory"
+    data_file = Path(__file__).parent.parent / "data" / "test_pwconv" / "passwd_old_format"
+
+    try:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            cp -a /etc/passwd '{tmpdir}/original-passwd'
+            cp -a /etc/shadow '{tmpdir}/original-shadow'
+            rm -f /etc/passwd
+            ln -s '{tmpdir}/passwd' /etc/passwd
+            rm -f /etc/shadow
+            """
+        )
+        shadow.host.fs.upload(str(data_file.resolve()), f"{tmpdir}/passwd")
+        shadow.host.conn.run(f"chmod 0644 '{tmpdir}/passwd'")
+        shadow.pwconv()
+        shadow.host.conn.run(
+            f"""
+            set -e
+            test -L /etc/passwd
+            test "$(readlink /etc/passwd)" = '{tmpdir}/passwd'
+            test "$(stat -c %a '{tmpdir}/passwd-')" = 600
+            """
+        )
+    finally:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            rm -f /etc/passwd /etc/shadow
+            cp -a '{tmpdir}/original-passwd' /etc/passwd
+            cp -a '{tmpdir}/original-shadow' /etc/shadow
+            rm -rf '{tmpdir}'
+            """
+        )

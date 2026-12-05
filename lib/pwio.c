@@ -92,7 +92,11 @@ static struct commonio_db passwd_db = {
 	false,			/* isopen */
 	false,			/* locked */
 	false,			/* readonly */
-	false			/* setname */
+	false,			/* setname */
+	NULL,			/* resolved_filename */
+	NULL,			/* resolved_basename */
+	-1,			/* dirfd */
+	-1			/* lockfd */
 };
 
 int pw_setdbname (const char *filename)

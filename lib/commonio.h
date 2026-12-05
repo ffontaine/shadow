@@ -113,9 +113,17 @@ struct commonio_db {
 	bool locked:1;
 	bool readonly:1;
 	bool setname:1;
+	/* Resolved database path and pinned parent directory. */
+	char *resolved_filename;
+	char *resolved_basename;
+	int dirfd;
+	/* Open descriptor on the lock file; held for the whole lock
+	 * lifetime, closing it releases the lock. -1 when unlocked. */
+	int lockfd;
 };
 
 extern int commonio_setname (struct commonio_db *, const char *);
+extern int commonio_open_dir (const char *path);
 extern bool commonio_present (const struct commonio_db *db);
 extern int commonio_lock (struct commonio_db *);
 extern int commonio_lock_nowait (struct commonio_db *, bool log);

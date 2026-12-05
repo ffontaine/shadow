@@ -15,11 +15,14 @@
 #ident "$Id$"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
+#include <limits.h>
 #ifdef WITH_SELINUX
 #include <selinux/selinux.h>
 #endif				/* WITH_SELINUX */
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -30,6 +33,7 @@
 #include "defines.h"
 #include "getdef.h"
 #include "groupio.h"
+#include "commonio.h"
 #include "io/fprintf.h"
 #include "nscd.h"
 #include "prototypes.h"
@@ -61,7 +65,11 @@
 static const char *Prog;
 
 static const char *filename, *fileeditname;
+static char fileedit_basename[PATH_MAX];
+static char *resolved_filename;
+static int target_dirfd = -1;
 static bool filelocked = false;
+static bool lock_attempted = false;
 static bool createedit = false;
 static int (*unlock) (bool);
 static bool quiet = false;
@@ -74,8 +82,41 @@ static bool tcb_mode = false;
 /* local function prototypes */
 static void usage (int status);
 static int create_backup_file (FILE *, char *, struct stat *);
+static int create_scratch_at (int, char *, size_t, const char *, FILE *,
+                               const struct stat *);
 static void vipwexit (const char *msg, int syserr, int ret);
-static void vipwedit (const char *, int (*)(void), int (*)(bool));
+static void vipwedit (const char *file, struct commonio_db *db,
+                      int (*file_lock) (void), int (*file_unlock) (bool));
+static char *shell_quote (const char *s);
+
+/*
+ * shell_quote - Return a single-quoted copy of s that can be embedded
+ * in a shell command passed to system(3) without being re-interpreted.
+ */
+static char *
+shell_quote (const char *s)
+{
+	char  *q;
+	size_t i;
+
+	q = malloc (strlen (s) * 4 + 3);
+	if (NULL == q)
+		return NULL;
+	q[0] = '\'';
+	for (i = 1; '\0' != *s; s++) {
+		if ('\'' == *s) {
+			q[i++] = '\'';
+			q[i++] = '\\';
+			q[i++] = '\'';
+			q[i++] = '\'';
+		} else {
+			q[i++] = *s;
+		}
+	}
+	q[i++] = '\'';
+	q[i] = '\0';
+	return q;
+}
 
 /*
  * usage - display usage message and exit
@@ -106,7 +147,7 @@ static void usage (int status)
  */
 static int create_backup_file (FILE * fp, char *backup, struct stat *sb)
 {
-	struct utimbuf ub;
+	struct timespec times[2];
 	FILE *bkfp;
 	int c;
 
@@ -133,9 +174,9 @@ static int create_backup_file (FILE * fp, char *backup, struct stat *sb)
 		return -1;
 	}
 
-	ub.actime = sb->st_atime;
-	ub.modtime = sb->st_mtime;
-	if (   (utime (backup, &ub) != 0)
+	times[0] = sb->st_atim;
+	times[1] = sb->st_mtim;
+	if (   (futimens (fileno (bkfp), times) != 0)
 	    || (fchown(fileno(bkfp), sb->st_uid, sb->st_gid) != 0)
 	    || (fchmod(fileno(bkfp), sb->st_mode) != 0)) {
 		fclose(bkfp);
@@ -151,6 +192,97 @@ static int create_backup_file (FILE * fp, char *backup, struct stat *sb)
 }
 
 /*
+ * create_scratch_at - create the scratch file pinned to a directory
+ * descriptor
+ *
+ * The file is created relative to dirfd with O_CREAT | O_EXCL and a
+ * CSPRNG-generated name, so it cannot be pre-created or swapped by a
+ * local attacker. Its content is copied from src and its timestamps,
+ * owner and mode match those of the original database. The absolute
+ * path of the scratch file is stored in path.
+ */
+static int
+create_scratch_at (int dirfd, char *path, size_t path_size,
+                   const char *parent, FILE *src, const struct stat *sb)
+{
+	char    name[32];
+	char   *fmt;
+	int     fd;
+	FILE   *fp;
+	int     c;
+	unsigned int tries;
+
+	for (tries = 0; tries < 100; tries++) {
+		/*
+		 * With O_EXCL the name only needs to be unique, and an
+		 * unpredictable name stops a local attacker with write
+		 * access to the directory from pre-creating it.
+		 */
+		unsigned long r = csrand_uniform (UINT32_MAX + 1UL);
+		if (stprintf_a (name, ".%s.%08lx", Prog, r) == -1) {
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		fd = openat (dirfd, name,
+		             O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd >= 0)
+			break;
+		if (errno != EEXIST)
+			return -1;
+	}
+	if (fd < 0)
+		return -1;
+
+	fmt = (0 == strcmp (parent, "/")) ? "%s%s" : "%s/%s";
+	if (stprintf (path, path_size, fmt, parent, name) == -1) {
+		(void) close (fd);
+		(void) unlinkat (dirfd, name, 0);
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+
+	fp = fdopen (fd, "w");
+	if (NULL == fp) {
+		(void) close (fd);
+		(void) unlinkat (dirfd, name, 0);
+		return -1;
+	}
+	c = 0;
+	if (fseeko (src, 0, SEEK_SET) == 0)
+		while ((c = getc (src)) != EOF) {
+			if (putc (c, fp) == EOF)
+				break;
+		}
+	if (   ((EOF != c)
+	       || (ferror (src) != 0)
+	       || (fflush (fp) != 0)
+	       || (fsync (fileno (fp)) != 0))) {
+		goto fail;
+	}
+	{
+		struct timespec times[2];
+		times[0] = sb->st_atim;
+		times[1] = sb->st_mtim;
+		if (   (futimens (fileno (fp), times) != 0)
+		    || (fchown (fileno (fp), sb->st_uid, sb->st_gid) != 0)
+		    || (fchmod (fileno (fp), sb->st_mode) != 0)) {
+			goto fail;
+		}
+	}
+	if (fclose (fp) != 0) {
+		(void) close (fd);
+		(void) unlinkat (dirfd, name, 0);
+		return -1;
+	}
+	return 0;
+      fail:
+	if (fclose (fp) != 0)
+		(void) close (fd);
+	(void) unlinkat (dirfd, name, 0);
+	return -1;
+}
+
+/*
  *
  */
 static void vipwexit (const char *msg, int syserr, int ret)
@@ -158,7 +290,10 @@ static void vipwexit (const char *msg, int syserr, int ret)
 	int err = errno;
 
 	if (createedit) {
-		if (unlink (fileeditname) != 0) {
+		if (   ((target_dirfd >= 0)
+		      ? unlinkat (target_dirfd, fileedit_basename, 0)
+		      : unlink (fileeditname))
+		    != 0) {
 			eprintf(_("%s: failed to remove %s\n"), Prog, fileeditname);
 			/* continue */
 		}
@@ -168,6 +303,14 @@ static void vipwexit (const char *msg, int syserr, int ret)
 			eprintf(_("%s: failed to unlock %s\n"), Prog, fileeditname);
 			SYSLOG(LOG_ERR, "failed to unlock %s", fileeditname);
 			/* continue */
+		}
+	}
+	if (!lock_attempted) {
+		free (resolved_filename);
+		resolved_filename = NULL;
+		if (target_dirfd >= 0) {
+			(void) close (target_dirfd);
+			target_dirfd = -1;
 		}
 	}
 	if (NULL != msg) {
@@ -194,7 +337,8 @@ static void vipwexit (const char *msg, int syserr, int ret)
  *
  */
 static void
-vipwedit (const char *file, int (*file_lock) (void), int (*file_unlock) (bool))
+vipwedit (const char *file, struct commonio_db *db,
+          int (*file_lock) (void), int (*file_unlock) (bool))
 {
 	int          status;
 	char         *to_rename;
@@ -202,11 +346,16 @@ vipwedit (const char *file, int (*file_lock) (void), int (*file_unlock) (bool))
 	pid_t        pid, orig_pgrp, editor_pgrp = -1;
 	sigset_t     mask, omask;
 	const char   *editor;
+	const char   *target_file = file;
 	struct stat  st1, st2;
 	/* FIXME: the following should have variable sizes */
-	char         filebackup[1024], fileedit[1024];
+	char         filebackup[PATH_MAX + 2], fileedit[PATH_MAX + 32];
+	char         resolved[PATH_MAX];
+	char         parent[PATH_MAX];
+	char         target_basename[PATH_MAX];
+	char         backup_basename[PATH_MAX];
+	char         *slash;
 
-	stprintf_a(filebackup, "%s-", file);
 #ifdef WITH_TCB
 	if (tcb_mode) {
 		if (   (mkdir (TCB_DIR "/" SHADOWTCB_SCRATCHDIR, 0700) != 0)
@@ -221,17 +370,60 @@ vipwedit (const char *file, int (*file_lock) (void), int (*file_unlock) (bool))
 		         Prog, user);
 	} else {
 #endif				/* WITH_TCB */
-		stprintf_a(fileedit, "/etc/.%s.XXXXXX", Prog);
 #ifdef WITH_TCB
 	}
 #endif				/* WITH_TCB */
 	unlock = file_unlock;
 	filename = file;
 	fileeditname = fileedit;
+	lock_attempted = false;
 
 	if (access (file, F_OK) != 0) {
 		vipwexit (file, 1, 1);
 	}
+	/* Keep temporary and backup files alongside the actual database. */
+#ifdef WITH_TCB
+	if (tcb_mode) {
+		stprintf_a(filebackup, "%s-", file);
+	} else
+#endif				/* WITH_TCB */
+	{
+		if (NULL == realpath (file, resolved)) {
+			vipwexit (file, 1, 1);
+		}
+		resolved_filename = strdup (resolved);
+		if (NULL == resolved_filename) {
+			vipwexit (_("out of memory"), 0, 1);
+		}
+		target_file = resolved_filename;
+		slash = strrchr (resolved_filename, '/');
+		if (NULL == slash || '\0' == slash[1]) {
+			vipwexit (_("invalid database path"), 0, 1);
+		}
+		if (stprintf_a (target_basename, "%s", slash + 1) == -1) {
+			vipwexit (_("invalid database path"), 0, 1);
+		}
+		if (stprintf_a (backup_basename, "%s-", target_basename) == -1) {
+			vipwexit (_("invalid database path"), 0, 1);
+		}
+		if (slash == resolved_filename) {
+			strcpy (parent, "/");
+		} else {
+			(void) snprintf (parent, sizeof (parent), "%.*s",
+			                 (int) (slash - resolved_filename), resolved_filename);
+		}
+		target_dirfd = commonio_open_dir (parent);
+		if (target_dirfd < 0) {
+			vipwexit (_("failed to open database directory"), errno, 1);
+		}
+		if (stprintf_a (filebackup, "%s-", target_file) == -1) {
+			vipwexit (_("invalid database path"), 0, 1);
+		}
+		if (stprintf_a (fileedit, "%s/.%s.XXXXXX", parent, Prog) == -1) {
+			vipwexit (_("invalid database path"), 0, 1);
+		}
+	}
+	fileeditname = fileedit;
 #ifdef WITH_SELINUX
 	/* if SE Linux is enabled then set the context of all new files
 	   to be the context of the file we are editing */
@@ -253,6 +445,22 @@ vipwedit (const char *file, int (*file_lock) (void), int (*file_unlock) (bool))
 		vipwexit (_("failed to gain privileges"), errno, 1);
 	}
 #endif				/* WITH_TCB */
+	if (target_dirfd >= 0) {
+		/*
+		 * Pin the database to the resolution vipw already used, so the
+		 * lock is taken on the same directory as the source opened
+		 * below and the rename, instead of re-resolving the pathname
+		 * (which may be a symlink that is swapped in the meantime).
+		 */
+		char *basename_dup = strdup (target_basename);
+		if (NULL == basename_dup) {
+			vipwexit (_("out of memory"), 0, 1);
+		}
+		db->resolved_filename = resolved_filename;
+		db->resolved_basename = basename_dup;
+		db->dirfd = target_dirfd;
+		lock_attempted = true;
+	}
 	if (file_lock () == 0) {
 		vipwexit (_("Couldn't lock file"), errno, 5);
 	}
@@ -264,19 +472,61 @@ vipwedit (const char *file, int (*file_lock) (void), int (*file_unlock) (bool))
 #endif				/* WITH_TCB */
 
 	/* edited copy has same owners, perm */
-	if (stat (file, &st1) != 0) {
-		vipwexit (file, 1, 1);
-	}
-	f = fopen (file, "r");
-	if (NULL == f) {
-		vipwexit (file, 1, 1);
+	if (target_dirfd >= 0) {
+		/*
+		 * Open the source through the pinned directory so it is the same
+		 * inode the lock is held on and the rename below replaces, even
+		 * if the original pathname (a symlink) is swapped between the
+		 * initial resolution and now.
+		 */
+		int srcfd = openat (target_dirfd, target_basename,
+		                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+		if (srcfd < 0) {
+			vipwexit (file, 1, 1);
+		}
+		if (fstat (srcfd, &st1) != 0 || !S_ISREG (st1.st_mode)) {
+			(void) close (srcfd);
+			vipwexit (file, 1, 1);
+		}
+		f = fdopen (srcfd, "r");
+		if (NULL == f) {
+			(void) close (srcfd);
+			vipwexit (file, 1, 1);
+		}
+	} else {
+		if (stat (file, &st1) != 0) {
+			vipwexit (file, 1, 1);
+		}
+		f = fopen (file, "r");
+		if (NULL == f) {
+			vipwexit (file, 1, 1);
+		}
 	}
 #ifdef WITH_TCB
 	if (tcb_mode && (shadowtcb_gain_priv () == SHADOWTCB_FAILURE))
 		vipwexit (_("failed to gain privileges"), errno, 1);
 #endif				/* WITH_TCB */
-	if (create_backup_file (f, fileedit, &st1) != 0) {
-		vipwexit (_("Couldn't make backup"), errno, 1);
+	if (target_dirfd >= 0) {
+		/*
+		 * Create the scratch file pinned to the resolved parent
+		 * directory, so the pathname and the rename below cannot
+		 * refer to different directories.
+		 */
+		if (create_scratch_at (target_dirfd, fileedit, sizeof (fileedit),
+		                        parent, f, &st1) != 0) {
+			vipwexit (_("Couldn't make backup"), errno, 1);
+		}
+		slash = strrchr (fileedit, '/');
+		if (NULL == slash) {
+			vipwexit (_("invalid scratch file path"), 0, 1);
+		}
+		if (stprintf_a (fileedit_basename, "%s", slash + 1) == -1) {
+			vipwexit (_("invalid scratch file path"), 0, 1);
+		}
+	} else {
+		if (create_backup_file (f, fileedit, &st1) != 0) {
+			vipwexit (_("Couldn't make backup"), errno, 1);
+		}
 	}
 	(void) fclose (f);
 	createedit = true;
@@ -301,6 +551,7 @@ vipwedit (const char *file, int (*file_lock) (void), int (*file_unlock) (bool))
 		/* use the system() call to invoke the editor so that it accepts
 		   command line args in the EDITOR and VISUAL environment vars */
 		char  *buf;
+		char  *quoted;
 
 		/* Wait for parent to make us the foreground pgrp. */
 		if (orig_pgrp != -1) {
@@ -310,7 +561,13 @@ vipwedit (const char *file, int (*file_lock) (void), int (*file_unlock) (bool))
 				continue;
 		}
 
-		buf = xaprintf("%s %s", editor, fileedit);
+		/* fileedit may contain shell metacharacters if the database is
+		   a symbolic link to a path with such characters in it. */
+		quoted = shell_quote (fileedit);
+		if (NULL == quoted) {
+			exit (1);
+		}
+		buf = xaprintf("%s %s", editor, quoted);
 
 		status = system (buf);
 		if (-1 == status) {
@@ -438,9 +695,18 @@ vipwedit (const char *file, int (*file_lock) (void), int (*file_unlock) (bool))
 #ifdef WITH_TCB
 	}
 #endif				/* WITH_TCB */
-	unlink (filebackup);
-	link (file, filebackup);
-	if (rename (to_rename, file) == -1) {
+	if (target_dirfd >= 0) {
+		(void) unlinkat (target_dirfd, backup_basename, 0);
+		(void) linkat (target_dirfd, target_basename,
+		               target_dirfd, backup_basename, 0);
+	} else {
+		unlink (filebackup);
+		link (target_file, filebackup);
+	}
+	if ((target_dirfd >= 0
+	     ? renameat (target_dirfd, fileedit_basename,
+	                 target_dirfd, target_basename)
+	     : rename (to_rename, target_file)) == -1) {
 		eprinte(_("%s: can't restore %s (your changes are in %s)"),
 		        Prog, file, to_rename);
 #ifdef WITH_TCB
@@ -466,6 +732,14 @@ vipwedit (const char *file, int (*file_lock) (void), int (*file_unlock) (bool))
 		/* continue */
 	}
 	SYSLOG(LOG_INFO, "file %s edited", fileeditname);
+	if (!lock_attempted) {
+		free (resolved_filename);
+		resolved_filename = NULL;
+		if (target_dirfd >= 0) {
+			(void) close (target_dirfd);
+			target_dirfd = -1;
+		}
+	}
 }
 
 int main (int argc, char **argv)
@@ -547,14 +821,14 @@ int main (int argc, char **argv)
 	if (do_vigr) {
 #ifdef SHADOWGRP
 		if (editshadow) {
-			vipwedit (sgr_dbname (), sgr_lock, sgr_unlock);
+			vipwedit (sgr_dbname (), __sgr_get_db (), sgr_lock, sgr_unlock);
 			printf (MSG_WARN_EDIT_OTHER_FILE,
 			        sgr_dbname (),
 			        gr_dbname (),
 			        "vigr");
 		} else {
 #endif				/* SHADOWGRP */
-			vipwedit (gr_dbname (), gr_lock, gr_unlock);
+			vipwedit (gr_dbname (), __gr_get_db (), gr_lock, gr_unlock);
 #ifdef SHADOWGRP
 			if (sgr_file_present ()) {
 				printf (MSG_WARN_EDIT_OTHER_FILE,
@@ -576,13 +850,13 @@ int main (int argc, char **argv)
 				tcb_mode = true;
 			}
 #endif				/* WITH_TCB */
-			vipwedit (spw_dbname (), spw_lock, spw_unlock);
+			vipwedit (spw_dbname (), __spw_get_db (), spw_lock, spw_unlock);
 			printf (MSG_WARN_EDIT_OTHER_FILE,
 			        spw_dbname (),
 			        pw_dbname (),
 			        "vipw");
 		} else {
-			vipwedit (pw_dbname (), pw_lock, pw_unlock);
+			vipwedit (pw_dbname (), __pw_get_db (), pw_lock, pw_unlock);
 			if (spw_file_present ()) {
 				printf (MSG_WARN_EDIT_OTHER_FILE,
 				        pw_dbname (),

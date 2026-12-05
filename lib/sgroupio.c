@@ -221,7 +221,11 @@ static struct commonio_db gshadow_db = {
 	false,			/* isopen */
 	false,			/* locked */
 	false,			/* readonly */
-	false			/* setname */
+	false,			/* setname */
+	NULL,			/* resolved_filename */
+	NULL,			/* resolved_basename */
+	-1,			/* dirfd */
+	-1			/* lockfd */
 };
 
 int sgr_setdbname (const char *filename)
@@ -299,6 +303,11 @@ void __sgr_set_changed (void)
 void __sgr_del_entry (const struct commonio_entry *ent)
 {
 	commonio_del_entry (&gshadow_db, ent);
+}
+
+struct commonio_db *__sgr_get_db (void)
+{
+	return &gshadow_db;
 }
 
 /* Sort with respect to group ordering. */

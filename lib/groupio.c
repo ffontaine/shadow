@@ -119,7 +119,11 @@ static /*@owned@*/struct commonio_db group_db = {
 	false,			/* isopen */
 	false,			/* locked */
 	false,			/* readonly */
-	false			/* setname */
+	false,			/* setname */
+	NULL,			/* resolved_filename */
+	NULL,			/* resolved_basename */
+	-1,			/* dirfd */
+	-1			/* lockfd */
 };
 
 int gr_setdbname (const char *filename)
@@ -199,7 +203,7 @@ void __gr_set_changed (void)
 	return group_db.head;
 }
 
-/*@observer@*/const struct commonio_db *__gr_get_db (void)
+struct commonio_db *__gr_get_db (void)
 {
 	return &group_db;
 }

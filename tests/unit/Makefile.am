@@ -10,6 +10,7 @@ check_PROGRAMS = \
     test_atoi_strtoi \
     test_chkhash \
     test_chkname \
+    test_commonio_lock \
     test_defarg \
     test_stprintf \
     test_strtcpy \
@@ -72,6 +73,19 @@ test_chkname_CFLAGS = \
 test_chkname_LDFLAGS = \
     $(NULL)
 test_chkname_LDADD = \
+    $(LIBSHADOW) \
+    $(CMOCKA_LIBS) \
+    $(NULL)
+
+test_commonio_lock_SOURCES = \
+    test_commonio_lock.c \
+    $(NULL)
+test_commonio_lock_CFLAGS = \
+    $(AM_CFLAGS) \
+    $(NULL)
+test_commonio_lock_LDFLAGS = \
+    $(NULL)
+test_commonio_lock_LDADD = \
     $(LIBSHADOW) \
     $(CMOCKA_LIBS) \
     $(NULL)

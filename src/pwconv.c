@@ -36,8 +36,10 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pwd.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -47,6 +49,7 @@
 
 #include "defines.h"
 #include "getdef.h"
+#include "commonio.h"
 #include "io/fprintf.h"
 #include "nscd.h"
 #include "prototypes.h"
@@ -54,6 +57,7 @@
 #include "sssd.h"
 #include "shadowio.h"
 #include "shadowlog.h"
+#include "string/sprintf/stprintf.h"
 #include "string/strcmp/streq.h"
 
 
@@ -165,6 +169,8 @@ int main (int argc, char **argv)
 	struct spwd spent;
 	struct option_flags  flags = {.chroot = false};
 	bool process_selinux;
+	int passwd_backup_dirfd;
+	char passwd_backup_basename[PATH_MAX + 2];
 
 	log_set_progname(Prog);
 	log_set_logfd(stderr);
@@ -283,20 +289,62 @@ int main (int argc, char **argv)
 		SYSLOG(LOG_ERR, "failure while writing changes to %s", spw_dbname());
 		fail_exit (E_FAILURE, process_selinux);
 	}
+	/*
+	 * Capture the pinned database directory and the backup file name so the
+	 * backup-permission handling below can open the backup through the
+	 * already-resolved path, instead of re-resolving the pathname after the
+	 * database is closed. pw_close() clears the resolved path and closes the
+	 * directory descriptor, so the descriptor is duplicated here.
+	 */
+	passwd_backup_dirfd = -1;
+	{
+		struct commonio_db *db = __pw_get_db ();
+		if ((NULL != db) && (db->dirfd >= 0)
+		    && (NULL != db->resolved_basename)) {
+			passwd_backup_dirfd = dup (db->dirfd);
+			if ((passwd_backup_dirfd >= 0)
+			    && (stprintf_a (passwd_backup_basename, "%s-",
+			                    db->resolved_basename) == -1)) {
+				(void) close (passwd_backup_dirfd);
+				passwd_backup_dirfd = -1;
+			}
+		}
+	}
+
 	if (pw_close (process_selinux) == 0) {
 		eprintf(_("%s: failure while writing changes to %s\n"),
 		         Prog, pw_dbname ());
-		SYSLOG(LOG_ERR, "failure while writing changes to %s", pw_dbname());
+		SYSLOG(LOG_ERR, "failure while writing changes to %s", pw_dbname ());
 		fail_exit (E_FAILURE, process_selinux);
 	}
 
 	/* /etc/passwd- (backup file) */
-	errno = 0;
-	if ((chmod (PASSWD_FILE "-", 0600) != 0) && (errno != ENOENT)) {
-		eprintf(_("%s: failed to change the mode of %s to 0600\n"),
-		         Prog, PASSWD_FILE "-");
-		SYSLOG(LOG_ERR, "failed to change the mode of %s to 0600", PASSWD_FILE "-");
-		/* continue */
+	if (passwd_backup_dirfd >= 0) {
+		int backup_fd;
+		struct stat backup_stat;
+
+		errno = 0;
+		backup_fd = openat (passwd_backup_dirfd, passwd_backup_basename,
+		                    O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+		if (backup_fd >= 0) {
+			if ((fstat (backup_fd, &backup_stat) != 0)
+			    || !S_ISREG (backup_stat.st_mode)
+			    || (fchmod (backup_fd, 0600) != 0)) {
+				eprintf(_("%s: failed to change the mode of %s- to 0600\n"),
+				         Prog, pw_dbname ());
+				SYSLOG(LOG_ERR, "failed to change the mode of the %s backup to 0600",
+				         pw_dbname ());
+				/* continue */
+			}
+			(void) close (backup_fd);
+		} else if (errno != ENOENT) {
+			eprintf(_("%s: failed to open %s- to change its mode to 0600\n"),
+			         Prog, pw_dbname ());
+			SYSLOG(LOG_ERR, "failed to open the %s backup to change its mode to 0600",
+			         pw_dbname ());
+			/* continue */
+		}
+		(void) close (passwd_backup_dirfd);
 	}
 
 	if (pw_unlock (process_selinux) == 0) {

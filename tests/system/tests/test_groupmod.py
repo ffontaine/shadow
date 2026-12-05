@@ -4,12 +4,54 @@ Test groupmod
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import pytest
 from passlib.hash import sha512_crypt
 from pytest_mh.conn import ProcessError
 
 from framework.roles.shadow import Shadow
 from framework.topology import KnownTopology
+
+
+@contextmanager
+def _hold_file_lock(shadow: Shadow, lock_file: str):
+    """
+    Hold an exclusive flock on ``lock_file`` from a background holder process
+    so the shadow tools observe a genuinely busy kernel lock. The holder is
+    killed and the lock waited for to be released before the block exits.
+    """
+    tmpdir = shadow.host.conn.run(
+        "mktemp -d /var/tmp/shadow-lock-holder.XXXXXX"
+    ).stdout.strip()
+    assert tmpdir, "Failed to create temporary directory"
+    try:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            setsid flock -x {lock_file} -c 'sleep 300' &
+            echo $! > '{tmpdir}/holder'
+            sleep 0.5
+            """
+        )
+        yield
+    finally:
+        shadow.host.conn.run(
+            f"""
+            set -e
+            if [ -f '{tmpdir}/holder' ]; then
+                hp=$(cat '{tmpdir}/holder')
+                kill -9 -- "-$hp" 2>/dev/null || true
+                i=0
+                while [ "$i" -lt 25 ] && ! flock -x -n {lock_file} -c true; do
+                    sleep 0.2
+                    i=$((i + 1))
+                done
+            fi
+            rm -rf '{tmpdir}'
+            """,
+            raise_on_error=False,
+        )
 
 
 @pytest.mark.topology(KnownTopology.Shadow)
@@ -681,10 +723,10 @@ def test_groupmod__change_groupname_no_changes(shadow: Shadow):
 @pytest.mark.topology(KnownTopology.Shadow)
 def test_groupmod__change_gid_error_locked_group_file(shadow: Shadow):
     """
-    :title: Changing GID fails when /etc/group file is locked
+    :title: Changing GID fails when the /etc/group lock is held
     :setup:
         1. Create group
-        2. Create lock file /etc/group.lock
+        2. Hold the /etc/group lock with a background process
     :steps:
         1. Attempt to change GID
         2. Verify that groupmod command fails
@@ -698,20 +740,21 @@ def test_groupmod__change_gid_error_locked_group_file(shadow: Shadow):
     shadow.groupadd("tgroup")
     shadow.fs.touch("/etc/group.lock")
 
-    with pytest.raises(ProcessError) as exc_info:
-        shadow.groupmod("-g 1500 tgroup")
+    with _hold_file_lock(shadow, "/etc/group.lock"):
+        with pytest.raises(ProcessError) as exc_info:
+            shadow.groupmod("-g 1500 tgroup")
 
-    assert exc_info.value.rc == 10, f"Expected rc=10 (cannot lock file), got {exc_info.value.rc}"
+        assert exc_info.value.rc == 10, f"Expected rc=10 (cannot lock file), got {exc_info.value.rc}"
 
-    group_entry = shadow.tools.getent.group("tgroup")
-    assert group_entry is not None, "Group should be found"
-    assert group_entry.name == "tgroup", "Incorrect groupname"
-    assert group_entry.gid == 1001, "Incorrect GID"
+        group_entry = shadow.tools.getent.group("tgroup")
+        assert group_entry is not None, "Group should be found"
+        assert group_entry.name == "tgroup", "Incorrect groupname"
+        assert group_entry.gid == 1001, "Incorrect GID"
 
-    if shadow.host.features["gshadow"]:
-        gshadow_entry = shadow.tools.getent.gshadow("tgroup")
-        assert gshadow_entry is not None, "Group should be found"
-        assert gshadow_entry.name == "tgroup", "Incorrect groupname"
+        if shadow.host.features["gshadow"]:
+            gshadow_entry = shadow.tools.getent.gshadow("tgroup")
+            assert gshadow_entry is not None, "Group should be found"
+            assert gshadow_entry.name == "tgroup", "Incorrect groupname"
 
 
 @pytest.mark.topology(KnownTopology.Shadow)
@@ -891,10 +934,10 @@ def test_groupmod__change_gid_and_group_name_and_password(shadow: Shadow):
 @pytest.mark.topology(KnownTopology.Shadow)
 def test_groupmod__change_gid_and_groupname_error_locked_gshadow(shadow: Shadow):
     """
-    :title: Changing GID and name of group fails when /etc/gshadow is locked
+    :title: Changing GID and name of group fails when the /etc/gshadow lock is held
     :setup:
         1. Create group
-        2. Create lock file /etc/gshadow.lock
+        2. Hold the /etc/gshadow lock with a background process
     :steps:
         1. Attempt to change GID and group name
         2. Verify that groupmod command fails
@@ -908,30 +951,31 @@ def test_groupmod__change_gid_and_groupname_error_locked_gshadow(shadow: Shadow)
     shadow.groupadd("tgroup1")
     shadow.fs.touch("/etc/gshadow.lock")
 
-    with pytest.raises(ProcessError) as exc_info:
-        shadow.groupmod("-g 1500 -n tgroup2 tgroup1")
+    with _hold_file_lock(shadow, "/etc/gshadow.lock"):
+        with pytest.raises(ProcessError) as exc_info:
+            shadow.groupmod("-g 1500 -n tgroup2 tgroup1")
 
-    assert exc_info.value.rc == 10, f"Expected return code 10 (cannot lock file), got {exc_info.value.rc}"
+        assert exc_info.value.rc == 10, f"Expected return code 10 (cannot lock file), got {exc_info.value.rc}"
 
-    group_entry = shadow.tools.getent.group("tgroup1")
-    assert group_entry is not None, "Group should be found"
-    assert group_entry.name == "tgroup1", "Incorrect groupname"
-    assert group_entry.gid == 1001, "Incorrect GID"
+        group_entry = shadow.tools.getent.group("tgroup1")
+        assert group_entry is not None, "Group should be found"
+        assert group_entry.name == "tgroup1", "Incorrect groupname"
+        assert group_entry.gid == 1001, "Incorrect GID"
 
-    if shadow.host.features["gshadow"]:
-        gshadow_entry = shadow.tools.getent.gshadow("tgroup1")
-        assert gshadow_entry is not None, "Group should be found"
-        assert gshadow_entry.name == "tgroup1", "Incorrect groupname"
+        if shadow.host.features["gshadow"]:
+            gshadow_entry = shadow.tools.getent.gshadow("tgroup1")
+            assert gshadow_entry is not None, "Group should be found"
+            assert gshadow_entry.name == "tgroup1", "Incorrect groupname"
 
 
 @pytest.mark.topology(KnownTopology.Shadow)
 def test_groupmod__change_gid_change_primary_group_error_locked_passwd(shadow: Shadow):
     """
-    :title: Changing GID for primary group for user fails when /etc/passwd is locked
+    :title: Changing GID for primary group for user fails when the /etc/passwd lock is held
     :setup:
         1. Create group
         2. Create user with group as primary group
-        3. Create lock file /etc/passwd.lock
+        3. Hold the /etc/passwd lock with a background process
     :steps:
         1. Attempt to change GID of group
         2. Verify that groupmod command fails
@@ -950,25 +994,26 @@ def test_groupmod__change_gid_change_primary_group_error_locked_passwd(shadow: S
     shadow.useradd("-g tgroup tuser")
     shadow.fs.touch("/etc/passwd.lock")
 
-    with pytest.raises(ProcessError) as exc_info:
-        shadow.groupmod("-g 1500 tgroup")
+    with _hold_file_lock(shadow, "/etc/passwd.lock"):
+        with pytest.raises(ProcessError) as exc_info:
+            shadow.groupmod("-g 1500 tgroup")
 
-    assert exc_info.value.rc == 10, f"Expected return code 10 (cannot lock file), got {exc_info.value.rc}"
+        assert exc_info.value.rc == 10, f"Expected return code 10 (cannot lock file), got {exc_info.value.rc}"
 
-    group_entry = shadow.tools.getent.group("tgroup")
-    assert group_entry is not None, "Group should be found"
-    assert group_entry.name == "tgroup", "Incorrect groupname"
-    assert group_entry.gid == 1001, "Incorrect GID"
+        group_entry = shadow.tools.getent.group("tgroup")
+        assert group_entry is not None, "Group should be found"
+        assert group_entry.name == "tgroup", "Incorrect groupname"
+        assert group_entry.gid == 1001, "Incorrect GID"
 
-    passwd_entry = shadow.tools.getent.passwd("tuser")
-    assert passwd_entry is not None, "User should be found"
-    assert passwd_entry.name == "tuser", "Incorrect username"
-    assert passwd_entry.gid == 1001, "Incorrect GID"
+        passwd_entry = shadow.tools.getent.passwd("tuser")
+        assert passwd_entry is not None, "User should be found"
+        assert passwd_entry.name == "tuser", "Incorrect username"
+        assert passwd_entry.gid == 1001, "Incorrect GID"
 
-    if shadow.host.features["gshadow"]:
-        gshadow_entry = shadow.tools.getent.gshadow("tgroup")
-        assert gshadow_entry is not None, "Group should be found"
-        assert gshadow_entry.name == "tgroup", "Incorrect groupname"
+        if shadow.host.features["gshadow"]:
+            gshadow_entry = shadow.tools.getent.gshadow("tgroup")
+            assert gshadow_entry is not None, "Group should be found"
+            assert gshadow_entry.name == "tgroup", "Incorrect groupname"
 
 
 @pytest.mark.topology(KnownTopology.Shadow)
